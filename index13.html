@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>File Organizer</title>
+  <style>
+    body { font-family: Inter, Arial, sans-serif; margin: 20px; background:#f7fafc; color:#0f172a; }
+    h1 { text-align:center; margin-bottom:14px; }
+    .top { display:flex; gap:12px; align-items:center; justify-content:center; margin-bottom:18px; }
+    input[type=file] { border-radius:6px; padding:6px; }
+    button { padding:8px 12px; border-radius:8px; border:0; background:#2563eb; color:white; cursor:pointer; }
+    button.secondary { background:#334155; }
+    button.danger { background:#dc2626; }
+    .grid { display:grid; grid-template-columns: repeat(auto-fill,minmax(140px,1fr)); gap:16px; margin-top:18px; }
+    .folder { background:white; border-radius:10px; padding:12px; box-shadow:0 1px 3px rgba(2,6,23,0.06); text-align:center; cursor:pointer; }
+    .folder:hover { transform:translateY(-3px); transition:all .12s ease; }
+    .folder .icon { font-size:34px; margin-bottom:8px; }
+    .meta { font-size:13px; color:#475569; margin-top:6px; }
+    .file-list { margin-top:22px; background:white; border-radius:10px; padding:12px; box-shadow:0 1px 3px rgba(2,6,23,0.06); }
+    .file-list ul { list-style:none; padding:0; margin:0; }
+    .file-list li { padding:8px 0; display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #eef2f7; }
+    a.download { color:#0369a1; text-decoration:underline; margin-right:8px; }
+    .note { text-align:center; color:#475569; font-size:13px; margin-top:8px; }
+  </style>
+
+  <!-- PDF.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.14.305/pdf.min.js"></script>
+  <!-- Mammoth.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.4.2/mammoth.browser.min.js"></script>
+</head>
+<body>
+  <h1>📂File Organizer</h1>
+
+  <div class="top">
+    <input id="fileInput" type="file" accept=".pdf,.docx,.txt" />
+    <button id="uploadBtn">Upload & Categorize</button>
+    <button id="clearBtn" class="secondary">Clear All</button>
+  </div>
+
+  <div class="note">Behavior: check filename first → if no clear match, extract text (TXT/PDF/DOCX) → categorize → fallback to Misc if still unclear. Files stored in IndexedDB (no small-size limit).</div>
+
+  <div id="foldersGrid" class="grid"></div>
+
+  <div id="filePanel" class="file-list" style="display:none;">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <h3 id="panelTitle" style="margin:0;"></h3>
+      <div>
+        <button id="closePanel" class="secondary">Close</button>
+        <button id="deleteFolderBtn" class="danger">Delete Folder</button>
+      </div>
+    </div>
+    <ul id="filesList"></ul>
+  </div>
+
+<script>
+(async function(){
+  // ---------- IndexedDB setup ----------
+  const DB_NAME = "SmartFileOrganizerDB_v2";
+  const STORE = "files";
+  const db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = (e) => {
+      const d = e.target.result;
+      if (!d.objectStoreNames.contains(STORE)) {
+        d.createObjectStore(STORE, { keyPath: "id", autoIncrement: true });
+      }
+    };
+    req.onsuccess = (e) => resolve(e.target.result);
+    req.onerror = (e) => reject(e.target.error);
+  });
+  function objectStore(mode="readonly") { return db.transaction(STORE, mode).objectStore(STORE); }
+
+  // ---------- Category definitions ----------
+const CATEGORIES_ORDER = [
+  "Assignments",
+  "Work",
+  "Notes/Modules",
+  "Tickets",
+  "Certificates",
+  "Certifications",
+  "Bills",
+  "Misc"
+];
+
+const STRONG = {
+  "Bills": [/invoice\b/i, /\bamount\s+due\b/i, /payment\s+due/i, /\btotal[:\s]*\$?\s*\d+/i, /\bsubtotal\b/i, /\breceipt\b/i],
+  "Tickets": [/boarding\s*pass/i, /\bpnr\b/i, /\bitinerary\b/i, /\bseat\b/i, /\bboarding\b/i, /\bticket\b/i, /\bdeparture\b/i, /\barrival\b/i, /\breservation\b/i],
+  "Work": [
+    /\bresume\b/i, /\bcurriculum vitae\b/i, /\bcv\b/i,
+    /\boffer letter\b/i, /\bemployment\b/i, /\bjob\b/i
+  ],
+  "Certificates": [/this is to certify/i, /certificate of/i, /\bcertificate\b/i, /\bdiploma\b/i, /\bissued to\b/i],
+  "Certifications": [/certification\b/i, /\bcoursera\b/i, /\budemy\b/i, /\bedx\b/i, /\bbadge\b/i],
+  "Assignments": [
+    /\bdigital assignment\b/i, /\bassignment\b/i, /\bhomework\b/i, /\bdue date\b/i,
+    /\bsubmission\b/i, /\blab report\b/i, /\bproject report\b/i, /\bdeadline\b/i
+  ],
+  "Notes/Modules": [/\bnotes\b/i, /\bmodule\b/i, /\bsyllabus\b/i, /\blecture\b/i, /\bslides\b/i]
+};
+
+
+// Keywords for scoring
+const KEYWORDS = {
+  "Bills": ["invoice","receipt","payment","amount","due","bill","total","gst","tax","subtotal"],
+  "Tickets": ["ticket","boarding","pnr","reservation","flight","train","bus","seat","gate","itinerary","booking","pass"],
+  "Work": ["resume","cv","curriculum vitae","cover letter","offer letter","employment","company","position","interview","salary","payslip","education","experience","objective","skills"],
+  "Certificates": ["certificate","diploma","degree","transcript","certified","issued to","certificate of completion"],
+  "Certifications": ["certification","coursera","udemy","edx","badge","certificate id","certificate number"],
+  "Assignments": ["assignment","homework","report","submission","lab","task","deadline"], // 🚫 "project" fully removed
+  "Notes/Modules": ["notes","module","syllabus","lecture","slides","chapter","module note"]
+};
+
+
+  // ---------- Helpers ----------
+  async function getAllFiles() {
+    return new Promise((res, rej) => {
+      const out = [];
+      const req = objectStore().openCursor();
+      req.onsuccess = (e) => {
+        const cur = e.target.result;
+        if (cur) { out.push(cur.value); cur.continue(); }
+        else res(out);
+      };
+      req.onerror = (e) => rej(e.target.error);
+    });
+  }
+
+  // Count occurrences of keyword in text (simple approach)
+  function countOccurrences(text, substring) {
+    if (!substring) return 0;
+    let count = 0;
+    let pos = text.indexOf(substring);
+    while (pos !== -1) {
+      count++;
+      pos = text.indexOf(substring, pos + substring.length);
+    }
+    return count;
+  }
+
+  // Classification routine: given text (filename or extracted content), return category or "Uncertain"
+  function classifyCandidate(text) {
+    const combined = (text || '').toLowerCase();
+
+    // 1) strong patterns (immediate)
+    for (const cat of CATEGORIES_ORDER) {
+      if (cat === "Misc") continue;
+      if (!STRONG[cat]) continue;
+      for (const r of STRONG[cat]) {
+        if (r.test(combined)) return cat;
+      }
+    }
+
+    // 2) scoring with keywords
+    const scores = {};
+    for (const cat of CATEGORIES_ORDER) {
+      if (cat === "Misc") continue;
+      scores[cat] = 0;
+      const list = KEYWORDS[cat] || [];
+      for (const kw of list) {
+        scores[cat] += countOccurrences(combined, kw.toLowerCase());
+      }
+    }
+
+    const entries = Object.entries(scores).sort((a,b)=>b[1]-a[1]);
+    const top = entries[0] || [null,0];
+    const next = entries[1] || [null,0];
+
+    const topCat = top[0], topScore = top[1], nextScore = next[1];
+
+    // require strictly higher score and at least 1 match to avoid overlaps
+    if (topScore > 0 && topScore > nextScore) return topCat;
+
+    return "Uncertain";
+  }
+
+  // ---------- Text extraction ----------
+  // pdf.js worker (use CDN worker)
+  try {
+    if (pdfjsLib && pdfjsLib.GlobalWorkerOptions) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.14.305/pdf.worker.min.js';
+    }
+  } catch (e) { /* ignore if pdfjsLib missing */ }
+
+  async function extractTextFromFile(file) {
+    const name = (file.name || '').toLowerCase();
+    // TXT
+    if (name.endsWith('.txt') || file.type === 'text/plain') {
+      try { return await file.text(); } catch(e){ return ''; }
+    }
+    // PDF
+    if (name.endsWith('.pdf') || file.type === 'application/pdf') {
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+        const pdf = await loadingTask.promise;
+        let full = '';
+        for (let i = 1; i <= pdf.numPages; i++) {
+          const page = await pdf.getPage(i);
+          const txt = await page.getTextContent();
+          full += txt.items.map(it => it.str).join(' ') + ' ';
+        }
+        return full;
+      } catch (e) {
+        console.warn('PDF extraction failed:', e);
+        try { return await file.text(); } catch(e){ return ''; }
+      }
+    }
+    // DOCX
+    if (name.endsWith('.docx') || file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') {
+      try {
+        const arrayBuffer = await file.arrayBuffer();
+        const result = await window.mammoth.extractRawText({ arrayBuffer });
+        return result.value || '';
+      } catch (e) {
+        console.warn('DOCX extraction failed:', e);
+        try { return await file.text(); } catch(e){ return ''; }
+      }
+    }
+    // fallback
+    try { return await file.text(); } catch(e){ return ''; }
+  }
+
+  // ---------- Save file: filename-first, then content fallback ----------
+  async function saveFileWithClassification(file) {
+    // 1) try filename
+    const filename = file.name || '';
+    const byName = classifyCandidate(filename);
+    let category = null;
+
+    if (byName !== "Uncertain") {
+      category = byName;
+    } else {
+      // 2) need to inspect file content
+      const extracted = await extractTextFromFile(file);
+      const byContent = classifyCandidate(extracted);
+      category = (byContent !== "Uncertain") ? byContent : "Misc";
+    }
+
+    // store the file blob directly in IndexedDB
+    return new Promise((resolve, reject) => {
+      const req = objectStore("readwrite").add({
+        name: file.name,
+        blob: file,         // store the File (Blob)
+        category,
+        ts: Date.now()
+      });
+      req.onsuccess = () => resolve(category);
+      req.onerror = (e) => reject(e.target.error);
+    });
+  }
+
+  // ---------- Rendering & UI ----------
+  const foldersGrid = document.getElementById('foldersGrid');
+  const filePanel = document.getElementById('filePanel');
+  const panelTitle = document.getElementById('panelTitle');
+  const filesList = document.getElementById('filesList');
+  const closePanel = document.getElementById('closePanel');
+  const deleteFolderBtn = document.getElementById('deleteFolderBtn');
+  const uploadBtn = document.getElementById('uploadBtn');
+  const clearBtn = document.getElementById('clearBtn');
+  const fileInput = document.getElementById('fileInput');
+
+  async function renderFolders() {
+    const files = await getAllFiles();
+    const grouped = {};
+    for (const f of files) {
+      if (!grouped[f.category]) grouped[f.category] = [];
+      grouped[f.category].push(f);
+    }
+
+    foldersGrid.innerHTML = '';
+    for (const cat of CATEGORIES_ORDER) {
+      if (!grouped[cat] || grouped[cat].length === 0) continue;
+      const div = document.createElement('div');
+      div.className = 'folder';
+      div.innerHTML = `<div class="icon">📁</div><div style="font-weight:600">${cat}</div><div class="meta">${grouped[cat].length} file(s)</div>`;
+      div.onclick = () => openFolder(cat);
+      foldersGrid.appendChild(div);
+    }
+  }
+
+  async function openFolder(category) {
+    const files = (await getAllFiles()).filter(f => f.category === category);
+    panelTitle.textContent = `Files in "${category}"`;
+    filesList.innerHTML = '';
+
+    if (files.length === 0) {
+      filesList.innerHTML = '<li style="padding:8px 0;color:#64748b;">No files</li>';
+    } else {
+      for (const f of files) {
+        const li = document.createElement('li');
+
+        const left = document.createElement('div');
+        left.style.display = 'flex';
+        left.style.gap = '12px';
+        left.style.alignItems = 'center';
+        const name = document.createElement('span');
+        name.textContent = f.name;
+        name.style.fontWeight = '600';
+        left.appendChild(name);
+
+        const right = document.createElement('div');
+        right.style.display = 'flex';
+        right.style.gap = '8px';
+        // download link
+        const a = document.createElement('a');
+        a.textContent = 'Download';
+        a.className = 'download';
+        a.href = URL.createObjectURL(f.blob); // f.blob is a Blob/File
+        a.download = f.name;
+        right.appendChild(a);
+
+        // delete file button
+        const del = document.createElement('button');
+        del.textContent = 'Delete';
+        del.style.background = '#ef4444';
+        del.style.color = 'white';
+        del.style.border = 'none';
+        del.style.padding = '6px 8px';
+        del.style.borderRadius = '8px';
+        del.onclick = async (ev) => {
+          ev.stopPropagation();
+          if (!confirm(`Delete "${f.name}"?`)) return;
+          const req = objectStore("readwrite").delete(f.id);
+          req.onsuccess = async () => {
+            await renderFolders();
+            // keep panel open if still files exist
+            const remaining = (await getAllFiles()).filter(x => x.category === category);
+            if (remaining.length) openFolder(category); else filePanel.style.display = 'none';
+          };
+        };
+        right.appendChild(del);
+
+        li.appendChild(left);
+        li.appendChild(right);
+        filesList.appendChild(li);
+      }
+    }
+    filePanel.style.display = 'block';
+
+    deleteFolderBtn.onclick = async () => {
+      if (!confirm(`Delete all files in "${category}"? This cannot be undone.`)) return;
+      const all = await getAllFiles();
+      const toDelete = all.filter(x => x.category === category);
+      const store = objectStore("readwrite");
+      for (const item of toDelete) store.delete(item.id);
+      // refresh UI
+      await renderFolders();
+      filePanel.style.display = 'none';
+    };
+  }
+
+  closePanel.onclick = () => { filePanel.style.display = 'none'; };
+
+  // ---------- Events ----------
+  uploadBtn.onclick = async () => {
+    const file = fileInput.files[0];
+    if (!file) return alert('Choose a file (.txt, .pdf, .docx).');
+
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    if (!['txt','pdf','docx'].includes(ext)) return alert('Supported: .txt, .pdf, .docx only.');
+
+    try {
+      const cat = await saveFileWithClassification(file);
+      await renderFolders();
+      alert(`Saved "${file.name}" → ${cat}`);
+      fileInput.value = '';
+    } catch (e) {
+      console.error('Save error:', e);
+      alert('Failed to save file: ' + (e.message || e));
+    }
+  };
+
+  clearBtn.onclick = () => {
+    if (!confirm('Clear ALL files from the app (IndexedDB)?')) return;
+    const s = objectStore("readwrite");
+    s.clear();
+    renderFolders();
+    filePanel.style.display = 'none';
+  };
+
+  // initial render
+  await renderFolders();
+})();
+</script>
+</body>
+</html>
